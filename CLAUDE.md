@@ -180,6 +180,16 @@ starts with `/backup`. The containment check must compare against
 source is inside the backup directory". There is a test that fails exactly that
 way.
 
+**The clipboard is in the data root but belongs to none of what reads it.**
+`.homesync-clipboard/` holds the admin page's shared text and files for a day.
+Three things keep it out, and each one is needed: `index.DefaultSkip` names it
+(or every device syncs it), rsync excludes `/.homesync-clipboard/` anchored at
+the source root (or a pasted token lives on in the monthly snapshots), and the
+text is a file written through `crypt`, not a meta row (SQLite would hold it in
+plaintext, and in its free pages after it was cleared). A device with root
+scope can still write into the directory, as it can into `.trash`, so nothing
+read back from it is trusted: a sidecar's id is taken from its file name.
+
 **Encryption at rest is server-side.** The server holds the key, so it defends a
 stolen disk or a copied backup, not a compromised server. Sizes and hashes in
 the index always describe plaintext; the bytes on disk are longer.

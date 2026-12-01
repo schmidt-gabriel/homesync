@@ -101,3 +101,32 @@ func TestWatcherRecordsTouchedMTimeWithoutNewRevision(t *testing.T) {
 		t.Errorf("rev moved from %d to %d: a touch must not wake clients", before.Rev, after.Rev)
 	}
 }
+
+// The clipboard's files sit in the data root but are not part of the tree:
+// indexed, they would reach every device on the next sync.
+func TestScanSkipsClipboardDir(t *testing.T) {
+	ctx := context.Background()
+	ix := openTestIndex(t)
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".homesync-clipboard"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".homesync-clipboard", "abc"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "keep.txt"), []byte("y"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ix.Scan(ctx, root, DefaultSkip, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := ix.Lookup(ctx, "keep.txt"); !ok {
+		t.Fatal("keep.txt not indexed")
+	}
+	for _, p := range []string{".homesync-clipboard", ".homesync-clipboard/abc"} {
+		if _, ok, _ := ix.Lookup(ctx, p); ok {
+			t.Errorf("%s was indexed", p)
+		}
+	}
+}

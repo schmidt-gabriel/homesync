@@ -18,6 +18,7 @@ import (
 
 	"github.com/schmidt-gabriel/homesync/server/internal/api"
 	"github.com/schmidt-gabriel/homesync/server/internal/backup"
+	"github.com/schmidt-gabriel/homesync/server/internal/clipboard"
 	"github.com/schmidt-gabriel/homesync/server/internal/crypt"
 	"github.com/schmidt-gabriel/homesync/server/internal/ignore"
 	"github.com/schmidt-gabriel/homesync/server/internal/index"
@@ -297,6 +298,10 @@ func serve(cfg config) error {
 	if err != nil {
 		return err
 	}
+	clip, err := clipboard.New(st.Root(), ix, key)
+	if err != nil {
+		return err
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -332,7 +337,7 @@ func serve(cfg config) error {
 		}
 	}()
 
-	go runJanitor(ctx, ix, st, tr, rules, cfg)
+	go runJanitor(ctx, ix, st, tr, clip, rules, cfg)
 
 	// Validated here rather than at the first run, so a mount that is not
 	// where the server thinks it is says so on startup instead of at 03:00.
@@ -356,7 +361,7 @@ func serve(cfg config) error {
 			"source", cfg.backupPaths.Source, "dest", cfg.backupPaths.Dest)
 	}
 
-	handler := api.New(ix, st, tr, rules, backups)
+	handler := api.New(ix, st, tr, rules, backups, clip)
 	switch {
 	case cfg.adminNoAuth:
 		handler.EnableAdmin(cfg.adminUser, "", true)
@@ -431,7 +436,7 @@ func warnIfNoDevices(ctx context.Context, ix *index.Index) error {
 // runJanitor does the periodic housekeeping: full rescan, trash purge and
 // tombstone pruning.
 func runJanitor(ctx context.Context, ix *index.Index, st *store.Store, tr *trash.Trash,
-	rules *ignore.Shared, cfg config) {
+	clip *clipboard.Clipboard, rules *ignore.Shared, cfg config) {
 	ticker := time.NewTicker(cfg.rescanInterval)
 	defer ticker.Stop()
 
@@ -460,6 +465,12 @@ func runJanitor(ctx context.Context, ix *index.Index, st *store.Store, tr *trash
 			slog.Warn("trash purge failed", "err", err)
 		} else if removed > 0 {
 			slog.Info("purged trash", "items", removed, "older_than_days", cfg.trashDays)
+		}
+
+		if removed, err := clip.Purge(ctx, time.Now().Add(-clipboard.TTL)); err != nil {
+			slog.Warn("clipboard purge failed", "err", err)
+		} else if removed > 0 {
+			slog.Info("purged clipboard", "items", removed)
 		}
 
 		cutoff := time.Now().AddDate(0, 0, -cfg.tombstoneDays).UnixMilli()

@@ -125,6 +125,13 @@ func (s *Server) adminRoutes() {
 	s.mux.HandleFunc("DELETE /admin/api/backup/history", s.requireAdmin(s.handleAdminBackupClearHistory))
 	s.mux.HandleFunc("DELETE /admin/api/backup/snapshots/{name}", s.requireAdmin(s.handleAdminBackupDeleteSnapshot))
 
+	s.mux.HandleFunc("GET /admin/api/clipboard", s.requireAdmin(s.handleClipboard))
+	s.mux.HandleFunc("PUT /admin/api/clipboard/text", s.requireAdmin(s.handleClipboardText))
+	s.mux.HandleFunc("POST /admin/api/clipboard/files", s.requireAdmin(s.handleClipboardUpload))
+	s.mux.HandleFunc("GET /admin/api/clipboard/files/{id}", s.requireAdmin(s.handleClipboardDownload))
+	s.mux.HandleFunc("DELETE /admin/api/clipboard/files/{id}", s.requireAdmin(s.handleClipboardDelete))
+	s.mux.HandleFunc("GET /admin/api/clipboard/events", s.requireAdmin(s.handleClipboardEvents))
+
 	ui, err := fs.Sub(uiFiles, "ui")
 	if err != nil {
 		panic("embedded ui missing: " + err.Error())
