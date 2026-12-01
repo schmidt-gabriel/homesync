@@ -8,9 +8,11 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/schmidt-gabriel/homesync/server/internal/backup"
+	"github.com/schmidt-gabriel/homesync/server/internal/clipboard"
 	"github.com/schmidt-gabriel/homesync/server/internal/ignore"
 	"github.com/schmidt-gabriel/homesync/server/internal/index"
 	"github.com/schmidt-gabriel/homesync/server/internal/store"
@@ -35,6 +37,12 @@ type Server struct {
 	// job runs whether or not anyone has enabled the management page.
 	backups *backup.Manager
 
+	// clipboard backs the admin page's Clipboard tab. It has its own stream:
+	// a paste is not a change to the tree and must not wake the devices.
+	clipboard  *clipboard.Clipboard
+	clipEvents *broadcaster
+	clipRev    atomic.Int64
+
 	// admin is nil unless EnableAdmin was called; the management routes are
 	// not registered at all on a server without an admin password.
 	admin *admin
@@ -42,7 +50,7 @@ type Server struct {
 
 // New builds the router and starts forwarding index changes to SSE clients.
 func New(ix *index.Index, st *store.Store, tr *trash.Trash, rules *ignore.Shared,
-	backups *backup.Manager) *Server {
+	backups *backup.Manager, clip *clipboard.Clipboard) *Server {
 	s := &Server{
 		index:   ix,
 		store:   st,
@@ -51,6 +59,9 @@ func New(ix *index.Index, st *store.Store, tr *trash.Trash, rules *ignore.Shared
 		backups: backups,
 		events:  newBroadcaster(),
 		mux:     http.NewServeMux(),
+
+		clipboard:  clip,
+		clipEvents: newBroadcaster(),
 	}
 	s.routes()
 

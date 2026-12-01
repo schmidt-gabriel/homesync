@@ -60,6 +60,17 @@ func (b *broadcaster) publish(rev int64) {
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	serveSSE(w, r, s.events, "rev", func() (int64, bool) {
+		rev, err := s.index.CurrentRev(r.Context())
+		return rev, err == nil
+	})
+}
+
+// serveSSE streams revision hints from b until the client goes away. It sends
+// the current revision on connect, so a client that reconnects knows straight
+// away whether it missed anything.
+func serveSSE(w http.ResponseWriter, r *http.Request, b *broadcaster, event string,
+	current func() (int64, bool)) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "internal", "streaming unsupported")
@@ -73,13 +84,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	ch := s.events.subscribe()
-	defer s.events.unsubscribe(ch)
+	ch := b.subscribe()
+	defer b.unsubscribe(ch)
 
-	// Send the current revision immediately so a client that reconnects knows
-	// straight away whether it missed anything.
-	if rev, err := s.index.CurrentRev(r.Context()); err == nil {
-		fmt.Fprintf(w, "event: rev\ndata: {\"rev\":%d}\n\n", rev)
+	if rev, ok := current(); ok {
+		fmt.Fprintf(w, "event: %s\ndata: {\"rev\":%d}\n\n", event, rev)
 		flusher.Flush()
 	}
 
@@ -108,7 +117,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 					drained = false
 				}
 			}
-			fmt.Fprintf(w, "event: rev\ndata: {\"rev\":%d}\n\n", rev)
+			fmt.Fprintf(w, "event: %s\ndata: {\"rev\":%d}\n\n", event, rev)
 			flusher.Flush()
 
 		case <-ticker.C:
