@@ -238,7 +238,7 @@ func PlainSize(abs string, info os.FileInfo, key *crypt.Key) (int64, error) {
 func DefaultSkip(rel string, _ bool) bool {
 	for _, part := range strings.Split(rel, "/") {
 		switch part {
-		case ".trash", ".DS_Store", ".Spotlight-V100", ".Trashes",
+		case ".trash", ".homesync-clipboard", ".DS_Store", ".Spotlight-V100", ".Trashes",
 			".fseventsd", ".TemporaryItems", ".DocumentRevisions-V100",
 			// macOS writes this into any folder that has a custom icon.
 			"Icon\r":
