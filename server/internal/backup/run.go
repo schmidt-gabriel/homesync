@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/schmidt-gabriel/homesync/server/internal/clipboard"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -190,7 +191,11 @@ func execute(ctx context.Context, paths Paths, cfg Config, trigger string, now t
 		return finish(StatusFailed, "cannot read the backup directory: "+err.Error())
 	}
 
-	args := []string{"-a", "--delete", "--partial", "--stats"}
+	// The leading slash anchors the pattern to the top of the source: only the
+	// server's own clipboard is left out, not a user folder of the same name.
+	// It is there to last a day, and a snapshot would keep it for months.
+	args := []string{"-a", "--delete", "--partial", "--stats",
+		"--exclude=/" + clipboard.DirName + "/"}
 	// progress2 gives a running total and a to-chk counter, which is what the
 	// page draws, and outbuf=L flushes it per line — without it rsync buffers
 	// when its output is a pipe rather than a terminal, and the whole run

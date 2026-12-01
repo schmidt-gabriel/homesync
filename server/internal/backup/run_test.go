@@ -640,3 +640,43 @@ func TestIncrementalRunSeparatesCopiedFromChecked(t *testing.T) {
 		t.Errorf("checked = %d, want at least %d", last.Seen, total)
 	}
 }
+
+// The clipboard lives in the data root, which is the default backup source,
+// but it holds what was meant to last a day. Snapshotted, a pasted token would
+// survive in the monthly tier long after the clipboard dropped it.
+func TestExecuteLeavesTheClipboardOut(t *testing.T) {
+	if _, err := exec.LookPath("rsync"); err != nil {
+		t.Skip("rsync is not installed")
+	}
+
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source")
+	dest := filepath.Join(dir, "backup")
+	mustMkdir(t, filepath.Join(source, ".homesync-clipboard"))
+	mustMkdir(t, filepath.Join(source, "docs", ".homesync-clipboard"))
+	mustMkdir(t, dest)
+	mustWrite(t, filepath.Join(dest, ".homesync_backup_disk"), "")
+	mustWrite(t, filepath.Join(source, ".homesync-clipboard", "blob"), "token")
+	// Only the one at the root is the clipboard; a user's folder that happens
+	// to share the name is theirs and is backed up.
+	mustWrite(t, filepath.Join(source, "docs", ".homesync-clipboard", "mine"), "kept")
+	mustWrite(t, filepath.Join(source, "keep.txt"), "kept")
+
+	paths := DefaultPaths()
+	paths.Source, paths.Dest = source, dest
+	run := execute(context.Background(), paths, DefaultConfig(), TriggerManual,
+		time.Date(2026, 1, 1, 3, 0, 0, 0, time.UTC), 0, nil)
+	if run.Status != StatusSuccess {
+		t.Fatalf("run failed: %s", run.Error)
+	}
+	snap := filepath.Join(dest, "2026-01-01")
+	if _, err := os.Stat(filepath.Join(snap, ".homesync-clipboard")); !os.IsNotExist(err) {
+		t.Error("the clipboard was copied into the snapshot")
+	}
+	if got := readFile(t, filepath.Join(snap, "docs", ".homesync-clipboard", "mine")); got != "kept" {
+		t.Errorf("a nested folder of the same name was dropped: %q", got)
+	}
+	if got := readFile(t, filepath.Join(snap, "keep.txt")); got != "kept" {
+		t.Errorf("keep.txt = %q", got)
+	}
+}

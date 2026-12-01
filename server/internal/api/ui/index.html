@@ -533,12 +533,25 @@ let clipSaveTimer = null;
 // it is, a change from another browser must not replace what is being typed.
 let clipDirty = false;
 let clipPending = null; // remote text held back while editing
+// What this page last sent. Its own save comes back as an event too, and by
+// then the textarea may hold more keystrokes; that is not a remote change.
+let clipLastSent = null;
 let clipUpdatedAt = 0;
 
 function openClipStream() {
   if (clipStream || document.hidden) return;
-  clipStream = new EventSource("/admin/api/clipboard/events");
-  clipStream.addEventListener("clip", () => loadClipboard());
+  const stream = new EventSource("/admin/api/clipboard/events");
+  clipStream = stream;
+  stream.addEventListener("clip", () => loadClipboard());
+  // EventSource retries a dropped connection by itself, but gives up for good
+  // on a non-200 — which is what an expired session looks like after the
+  // server restarts. Left alone, the tab would stop updating without a word;
+  // loadClipboard either reopens the stream or lands on the login form.
+  stream.onerror = () => {
+    if (stream.readyState !== EventSource.CLOSED || clipStream !== stream) return;
+    clipStream = null;
+    setTimeout(() => { if (activeTab === "clipboard") loadClipboard(); }, 3000);
+  };
 }
 
 function closeClipStream() {
@@ -567,7 +580,9 @@ async function loadClipboard() {
 
   const area = $("clip-text");
   if (data.text !== area.value) {
-    if (clipDirty && document.activeElement === area) {
+    if (clipDirty && data.text === clipLastSent) {
+      // Our own save, overtaken by typing; the next save carries the rest.
+    } else if (clipDirty && document.activeElement === area) {
       clipPending = data.text;
       setClipStatus("");
       const load = document.createElement("button");
@@ -632,6 +647,7 @@ function renderClipFiles(files) {
 
 async function saveClipText() {
   const value = $("clip-text").value;
+  clipLastSent = value;
   setClipStatus("saving…");
   try {
     const res = await fetch("/admin/api/clipboard/text", {

@@ -3,8 +3,7 @@
 //
 // None of it is part of the synced tree. Text pasted to move a token from one
 // machine to another has no business reaching every device and every backup,
-// so the files live in a directory the scanner skips and the text in the meta
-// table.
+// so both live in a directory the scanner and the backup skip.
 package clipboard
 
 import (
@@ -45,10 +44,7 @@ var (
 	ErrTooLarge = errors.New("clipboard item too large")
 )
 
-const (
-	metaText   = "clipboard.text"
-	metaTextAt = "clipboard.text_at"
-)
+const metaTextAt = "clipboard.text_at"
 
 // Meta is the slice of the index this package needs.
 type Meta interface {
@@ -84,17 +80,30 @@ func New(dataRoot string, meta Meta, key *crypt.Key) (*Clipboard, error) {
 	return &Clipboard{dir: dir, meta: meta, key: key}, nil
 }
 
+// textFile holds the shared text. It is a file rather than a meta row so it
+// goes through the same encryption as everything else: SQLite would keep a
+// pasted token in plaintext, and in its free pages after it was cleared.
+const textFile = "text"
+
 func (c *Clipboard) Text(ctx context.Context) (Text, error) {
-	text, err := c.meta.GetMeta(ctx, metaText, "")
+	r, _, err := crypt.Open(filepath.Join(c.dir, textFile), c.key)
+	if errors.Is(err, os.ErrNotExist) {
+		return Text{}, nil
+	}
 	if err != nil {
 		return Text{}, err
 	}
+	defer r.Close()
+	b, err := io.ReadAll(io.LimitReader(r, MaxText+1))
+	if err != nil {
+		return Text{}, err
+	}
+	out := Text{Text: string(b)}
 	at, err := c.meta.GetMeta(ctx, metaTextAt, "")
 	if err != nil {
 		return Text{}, err
 	}
-	out := Text{Text: text}
-	if ms, err := strconv.ParseInt(at, 10, 64); err == nil && text != "" {
+	if ms, err := strconv.ParseInt(at, 10, 64); err == nil && out.Text != "" {
 		out.UpdatedAt = time.UnixMilli(ms).UTC()
 	}
 	return out, nil
@@ -104,7 +113,17 @@ func (c *Clipboard) SetText(ctx context.Context, s string, now time.Time) error 
 	if len(s) > MaxText {
 		return ErrTooLarge
 	}
-	if err := c.meta.SetMeta(ctx, metaText, s); err != nil {
+	path := filepath.Join(c.dir, textFile)
+	if s == "" {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else if _, err := c.writeAtomic(path, func(w io.Writer) (int64, error) {
+		if c.key != nil {
+			return crypt.Encrypt(w, strings.NewReader(s), *c.key)
+		}
+		return io.Copy(w, strings.NewReader(s))
+	}); err != nil {
 		return err
 	}
 	return c.meta.SetMeta(ctx, metaTextAt, strconv.FormatInt(now.UnixMilli(), 10))
@@ -127,6 +146,9 @@ func (c *Clipboard) readSidecar(id string) (File, error) {
 	if err := json.Unmarshal(b, &f); err != nil {
 		return File{}, err
 	}
+	// The file name was checked against idPattern; the contents were not,
+	// and a device with root scope can write them.
+	f.ID = id
 	return f, nil
 }
 

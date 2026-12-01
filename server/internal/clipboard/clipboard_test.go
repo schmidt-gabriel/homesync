@@ -41,13 +41,32 @@ func (m *memMeta) SetMeta(_ context.Context, key, value string) error {
 }
 
 func newTest(t *testing.T, key *crypt.Key) (*Clipboard, string) {
+	c, root, _ := newTestMeta(t, key)
+	return c, root
+}
+
+func newTestMeta(t *testing.T, key *crypt.Key) (*Clipboard, string, *memMeta) {
 	t.Helper()
 	root := t.TempDir()
-	c, err := New(root, &memMeta{m: map[string]string{}}, key)
+	meta := &memMeta{m: map[string]string{}}
+	c, err := New(root, meta, key)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	return c, root
+	return c, root, meta
+}
+
+func testKey(t *testing.T) *crypt.Key {
+	t.Helper()
+	text, err := crypt.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := crypt.ParseKey(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &key
 }
 
 var now = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
@@ -267,5 +286,53 @@ func TestOpenRejectsBadID(t *testing.T) {
 		if err := c.Delete(id); !errors.Is(err, ErrNotFound) {
 			t.Errorf("Delete(%q) = %v", id, err)
 		}
+	}
+}
+
+// The text is what people paste to move a token between machines, so with a
+// key set it must be no more readable on a stolen disk than a synced file is.
+func TestTextEncryptedAtRest(t *testing.T) {
+	c, root, meta := newTestMeta(t, testKey(t))
+	ctx := context.Background()
+	if err := c.SetText(ctx, "segredo-123", now); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range meta.m {
+		if strings.Contains(v, "segredo-123") {
+			t.Errorf("meta %s holds the plaintext", k)
+		}
+	}
+	filepath.WalkDir(root, func(p string, d fs.DirEntry, _ error) error {
+		if !d.IsDir() {
+			if b, _ := os.ReadFile(p); bytes.Contains(b, []byte("segredo-123")) {
+				t.Errorf("%s holds the plaintext", p)
+			}
+		}
+		return nil
+	})
+	if got, _ := c.Text(ctx); got.Text != "segredo-123" {
+		t.Fatalf("Text = %q", got.Text)
+	}
+}
+
+// A root-scoped device can write into the data root, this directory included,
+// and the page puts the id into a URL. An id taken from the sidecar's contents
+// could point the Delete button at another admin route.
+func TestSidecarIDComesFromItsFileName(t *testing.T) {
+	c, root := newTest(t, nil)
+	f, err := c.PutFile("a", strings.NewReader("x"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planted := `{"id":"../../backup/history","name":"a","size":1,"uploaded_at":"2026-12-01T12:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(root, DirName, f.ID+".json"), []byte(planted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	files, _ := c.Files()
+	if len(files) != 1 || files[0].ID != f.ID {
+		t.Fatalf("Files = %+v, want id %s", files, f.ID)
+	}
+	if _, got, err := c.Open(f.ID); err != nil || got.ID != f.ID {
+		t.Fatalf("Open = %+v, %v", got, err)
 	}
 }
