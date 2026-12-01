@@ -85,6 +85,13 @@
   textarea { font-family: var(--mono); font-size: 13px; min-height: 260px; resize: vertical; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .muted { color: var(--muted); font-size: 13px; }
+  #clip-text { min-height: 180px; width: 100%; box-sizing: border-box; }
+  #clip-rows a { color: var(--accent); }
+  .dropzone {
+    border: 1.5px dashed var(--border); border-radius: var(--radius); padding: 22px;
+    text-align: center; color: var(--muted); font-size: 14px; outline: none;
+  }
+  .dropzone.over, .dropzone:focus { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
   .token {
     font-family: var(--mono); font-size: 13px; background: var(--accent-soft);
     border: 1px solid var(--accent); border-radius: 7px; padding: 12px;
@@ -190,6 +197,7 @@
       <button data-tab="overview" aria-selected="true">Overview</button>
       <button data-tab="devices" aria-selected="false">Devices</button>
       <button data-tab="files" aria-selected="false">Files</button>
+      <button data-tab="clipboard" aria-selected="false">Clipboard</button>
       <button data-tab="trash" aria-selected="false">Trash</button>
       <button data-tab="backups" aria-selected="false">Backups</button>
       <button data-tab="ignore" aria-selected="false">Ignore rules</button>
@@ -240,6 +248,41 @@
           <table>
             <thead><tr><th>Name</th><th class="num">Size</th><th>Modified</th></tr></thead>
             <tbody id="file-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-clipboard" hidden>
+      <div class="panel">
+        <div class="row" style="justify-content:space-between; align-items:baseline">
+          <h2 style="margin:0">Text</h2>
+          <span class="muted" id="clip-updated"></span>
+        </div>
+        <p class="muted" style="margin:8px 0 12px">
+          Shared with every browser that has this tab open. Saved as you type; kept for 24 hours.
+        </p>
+        <textarea id="clip-text" spellcheck="false" placeholder="Paste or type here"></textarea>
+        <div class="row" style="justify-content:space-between; margin-top:8px">
+          <div class="row">
+            <button class="action" id="clip-copy">Copy</button>
+            <button class="ghost" id="clip-clear">Clear</button>
+          </div>
+          <span class="muted" id="clip-status"></span>
+        </div>
+      </div>
+      <div class="panel" id="clip-files-panel">
+        <h2>Files</h2>
+        <div class="dropzone" id="clip-drop" tabindex="0">
+          Drop files here, paste with <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>V</kbd>, or
+          <button class="ghost" id="clip-choose" type="button">Choose…</button>
+          <input type="file" id="clip-input" multiple hidden>
+        </div>
+        <div class="muted" id="clip-uploads" style="margin-top:8px"></div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>Name</th><th class="num">Size</th><th>Added</th><th></th></tr></thead>
+            <tbody id="clip-rows"></tbody>
           </table>
         </div>
       </div>
@@ -471,6 +514,8 @@ document.querySelectorAll("nav button").forEach((button) => {
     // The backup poll reschedules itself, so leaving the tab has to cancel it
     // or the page goes on polling for a tab nobody is looking at.
     if (activeTab !== "backups") clearTimeout(backupPoll);
+    // Same for the clipboard stream: one open connection per idle tab adds up.
+    if (activeTab !== "clipboard") closeClipStream();
     loaders[activeTab]?.();
   });
 });
@@ -479,6 +524,213 @@ function refresh() {
   loadOverview();
   loaders[activeTab]?.();
 }
+
+// ── Clipboard ────────────────────────────────────────────────────────────────
+
+let clipStream = null;
+let clipSaveTimer = null;
+// True from the first keystroke until the server has the latest value. While
+// it is, a change from another browser must not replace what is being typed.
+let clipDirty = false;
+let clipPending = null; // remote text held back while editing
+let clipUpdatedAt = 0;
+
+function openClipStream() {
+  if (clipStream || document.hidden) return;
+  clipStream = new EventSource("/admin/api/clipboard/events");
+  clipStream.addEventListener("clip", () => loadClipboard());
+}
+
+function closeClipStream() {
+  clipStream?.close();
+  clipStream = null;
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (activeTab !== "clipboard") return;
+  if (document.hidden) closeClipStream();
+  else { openClipStream(); loadClipboard(); }
+});
+
+function setClipStatus(text) { $("clip-status").textContent = text; }
+
+function renderClipUpdated() {
+  $("clip-updated").textContent = clipUpdatedAt ? `updated ${formatTime(clipUpdatedAt)}` : "";
+}
+setInterval(() => { if (activeTab === "clipboard") renderClipUpdated(); }, 30_000);
+
+async function loadClipboard() {
+  openClipStream();
+  const data = await api("/admin/api/clipboard");
+  clipUpdatedAt = data.text_updated_at ? Date.parse(data.text_updated_at) : 0;
+  renderClipUpdated();
+
+  const area = $("clip-text");
+  if (data.text !== area.value) {
+    if (clipDirty && document.activeElement === area) {
+      clipPending = data.text;
+      setClipStatus("");
+      const load = document.createElement("button");
+      load.className = "ghost";
+      load.textContent = "changed elsewhere — load";
+      load.addEventListener("click", () => {
+        area.value = clipPending;
+        clipPending = null;
+        clipDirty = false;
+        clearTimeout(clipSaveTimer);
+        setClipStatus("");
+      });
+      $("clip-status").append(load);
+    } else if (!clipDirty) {
+      const { selectionStart, selectionEnd } = area;
+      area.value = data.text;
+      area.setSelectionRange(selectionStart, selectionEnd);
+    }
+  }
+  renderClipFiles(data.files);
+}
+
+function renderClipFiles(files) {
+  const rows = $("clip-rows");
+  rows.replaceChildren();
+  if (!files.length) {
+    const tr = document.createElement("tr");
+    const td = cell("Nothing here yet.", "muted");
+    td.colSpan = 4;
+    tr.append(td);
+    rows.append(tr);
+    return;
+  }
+  for (const file of files) {
+    const tr = document.createElement("tr");
+    const name = document.createElement("td");
+    name.className = "path";
+    const link = document.createElement("a");
+    link.href = `/admin/api/clipboard/files/${file.id}`;
+    link.textContent = file.name;
+    name.append(link);
+
+    const actions = document.createElement("td");
+    actions.style.textAlign = "right";
+    const remove = document.createElement("button");
+    remove.className = "ghost danger";
+    remove.textContent = "Delete";
+    remove.addEventListener("click", async () => {
+      remove.disabled = true;
+      try {
+        await api(`/admin/api/clipboard/files/${file.id}`, { method: "DELETE" });
+      } catch (err) { alert(err.message); }
+      loadClipboard();
+    });
+    actions.append(remove);
+
+    tr.append(name, cell(formatBytes(file.size), "num"),
+      cell(formatTime(Date.parse(file.uploaded_at))), actions);
+    rows.append(tr);
+  }
+}
+
+async function saveClipText() {
+  const value = $("clip-text").value;
+  setClipStatus("saving…");
+  try {
+    const res = await fetch("/admin/api/clipboard/text", {
+      method: "PUT",
+      credentials: "same-origin",
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+      body: value,
+    });
+    if (res.status === 401) { showLogin(); return; }
+    if (!res.ok) throw new Error(res.status === 413 ? "text is too long (1 MB max)" : `save failed (${res.status})`);
+    // Typing may have gone on while the request was out.
+    if ($("clip-text").value === value) {
+      clipDirty = false;
+      setClipStatus("saved");
+    }
+  } catch (err) {
+    setClipStatus(err.message);
+  }
+}
+
+$("clip-text").addEventListener("input", () => {
+  clipDirty = true;
+  clearTimeout(clipSaveTimer);
+  clipSaveTimer = setTimeout(saveClipText, 500);
+});
+
+$("clip-copy").addEventListener("click", async () => {
+  const area = $("clip-text");
+  // navigator.clipboard exists only in secure contexts, and this page is
+  // usually reached over plain http on the LAN.
+  try {
+    await navigator.clipboard.writeText(area.value);
+  } catch {
+    area.select();
+    document.execCommand("copy");
+  }
+  setClipStatus("copied");
+});
+
+$("clip-clear").addEventListener("click", () => {
+  $("clip-text").value = "";
+  clipDirty = true;
+  clearTimeout(clipSaveTimer);
+  saveClipText();
+});
+
+function uploadClipFile(file, name) {
+  const line = document.createElement("div");
+  line.textContent = `${name}: starting…`;
+  $("clip-uploads").append(line);
+  // XMLHttpRequest rather than fetch: fetch still reports no upload progress.
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/admin/api/clipboard/files");
+  xhr.setRequestHeader("X-File-Name", encodeURIComponent(name));
+  xhr.upload.onprogress = (e) => {
+    if (e.lengthComputable) line.textContent = `${name}: ${Math.floor(e.loaded / e.total * 100)}%`;
+  };
+  xhr.onload = () => {
+    if (xhr.status === 401) { showLogin(); return; }
+    if (xhr.status === 201) { line.remove(); loadClipboard(); return; }
+    line.textContent = `${name}: ${xhr.status === 413 ? "too large (2 GB max)" : `failed (${xhr.status})`}`;
+  };
+  xhr.onerror = () => { line.textContent = `${name}: failed`; };
+  xhr.send(file);
+}
+
+function pastedName(file) {
+  if (file.name && file.name !== "image.png") return file.name;
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const ext = (file.type.split("/")[1] || "bin").replace(/[^a-z0-9]/gi, "");
+  return `pasted-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-` +
+    `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.${ext}`;
+}
+
+$("clip-choose").addEventListener("click", () => $("clip-input").click());
+$("clip-input").addEventListener("change", (e) => {
+  for (const file of e.target.files) uploadClipFile(file, file.name);
+  e.target.value = "";
+});
+
+const drop = $("clip-drop");
+drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+drop.addEventListener("drop", (e) => {
+  e.preventDefault();
+  drop.classList.remove("over");
+  for (const file of e.dataTransfer.files) uploadClipFile(file, file.name);
+});
+// Pasting anywhere on the files panel uploads; pasting into the textarea is
+// left alone so text paste behaves as text.
+$("clip-files-panel").addEventListener("paste", (e) => {
+  const files = [...(e.clipboardData?.files || [])];
+  if (!files.length) return;
+  e.preventDefault();
+  for (const file of files) uploadClipFile(file, pastedName(file));
+});
+
+loaders.clipboard = loadClipboard;
 
 // ── Overview ─────────────────────────────────────────────────────────────────
 
