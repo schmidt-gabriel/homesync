@@ -120,6 +120,8 @@ private struct ServerSettings: View {
 private struct GeneralSettings: View {
     @Bindable var model: AppModel
     @State private var draftFolder = ""
+    @State private var draftMaxDeletes = AppModel.defaultMaxDeletes
+    @State private var draftMaxPercent = AppModel.defaultMaxDeletePercent
 
     var body: some View {
         Form {
@@ -158,6 +160,47 @@ private struct GeneralSettings: View {
             }
 
             Section {
+                LabeledContent("At most") {
+                    HStack(spacing: 4) {
+                        TextField("", value: $draftMaxDeletes, format: .number)
+                            .frame(width: 70)
+                            .multilineTextAlignment(.trailing)
+                        Text("files")
+                    }
+                }
+
+                LabeledContent("and at most") {
+                    HStack(spacing: 4) {
+                        TextField("", value: $draftMaxPercent, format: .number)
+                            .frame(width: 70)
+                            .multilineTextAlignment(.trailing)
+                        Text("% of the folder")
+                    }
+                }
+
+                HStack {
+                    Text("""
+                        A sync that would delete more than this pauses and asks first. \
+                        The smaller of the two applies.
+                        """)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer()
+
+                    Button("Use Default") {
+                        draftMaxDeletes = AppModel.defaultMaxDeletes
+                        draftMaxPercent = AppModel.defaultMaxDeletePercent
+                    }
+                    Button("Apply") { applyLimits() }
+                        .disabled(!limitsChanged)
+                }
+            } header: {
+                Text("Deletion safety")
+            }
+
+            Section {
                 Toggle("Start HomeSync at login", isOn: Binding(
                     get: { model.launchesAtLogin },
                     set: { model.setLaunchesAtLogin($0) }
@@ -188,6 +231,8 @@ private struct GeneralSettings: View {
         .formStyle(.grouped)
         .onAppear {
             draftFolder = model.syncFolder
+            draftMaxDeletes = model.maxDeletesPerPull
+            draftMaxPercent = model.maxDeletePercent
             model.refreshLaunchesAtLogin()
         }
         // The settings window is kept alive once opened, so `onAppear` fires
@@ -213,6 +258,23 @@ private struct GeneralSettings: View {
         guard hasChanges else { return }
         model.syncFolder = expanded
         draftFolder = expanded
+        model.restart()
+    }
+
+    /// Below one file, or one percent, every deletion would pause; above a
+    /// hundred percent means nothing more than a hundred does.
+    private var limitsChanged: Bool {
+        draftMaxDeletes >= 1 && (1...100).contains(draftMaxPercent)
+            && (draftMaxDeletes != model.maxDeletesPerPull
+                || draftMaxPercent != model.maxDeletePercent)
+    }
+
+    /// The engine reads its limits once, so new ones take a restart. That is
+    /// also what makes a raised limit settle a pause that is already showing.
+    private func applyLimits() {
+        guard limitsChanged else { return }
+        model.maxDeletesPerPull = draftMaxDeletes
+        model.maxDeletePercent = draftMaxPercent
         model.restart()
     }
 

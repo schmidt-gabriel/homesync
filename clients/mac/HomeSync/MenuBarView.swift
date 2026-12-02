@@ -12,6 +12,10 @@ struct MenuBarView: View {
 
             Divider().padding(.vertical, 8)
 
+            if let pending = model.pendingDeletions, case .paused = model.state {
+                deletionReview(pending)
+            }
+
             if !model.conflicts.isEmpty {
                 conflictList
             }
@@ -103,6 +107,47 @@ struct MenuBarView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.tint)
+            }
+        }
+        .padding(.bottom, 10)
+    }
+
+    /// What the delete guard is holding back, listed in full, so the decision
+    /// is made on the files themselves and not on a count. A `.git/objects/`
+    /// run of hashes reads very differently from a list of documents.
+    private func deletionReview(_ paths: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(
+                "^[\(paths.count) file](inflect: true) waiting to be deleted",
+                systemImage: "trash")
+                .font(.caption.weight(.semibold))
+
+            ScrollView {
+                Text(paths.joined(separator: "\n"))
+                    .font(.caption2.monospaced())
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 140)
+            .padding(6)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 5))
+
+            HStack {
+                Button("Keep and Restore") { model.restorePendingDeletions() }
+                    .controlSize(.small)
+                    .help("Keep these files and upload them again, so every machine has them back.")
+
+                Button("Delete Anyway…") { model.authorizePendingDeletions() }
+                    .controlSize(.small)
+
+                Spacer()
+
+                Button("Copy List") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(paths.joined(separator: "\n"), forType: .string)
+                }
+                .buttonStyle(.link)
+                .font(.caption)
             }
         }
         .padding(.bottom, 10)

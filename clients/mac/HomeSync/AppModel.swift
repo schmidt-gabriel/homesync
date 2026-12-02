@@ -23,6 +23,23 @@ final class AppModel {
         didSet { UserDefaults.standard.set(syncFolder, forKey: "syncFolder") }
     }
 
+    /// The delete guard's two limits. Editable because the defaults assume a
+    /// folder of documents: a synced `.git` directory deletes hundreds of
+    /// objects in one ordinary `git gc`, and pausing on every one of those
+    /// teaches a person to click through the warning without reading it.
+    var maxDeletesPerPull: Int {
+        didSet { UserDefaults.standard.set(maxDeletesPerPull, forKey: "maxDeletesPerPull") }
+    }
+
+    /// A percentage of the files this machine knows about, as people think of
+    /// it, rather than the engine's fraction.
+    var maxDeletePercent: Int {
+        didSet { UserDefaults.standard.set(maxDeletePercent, forKey: "maxDeletePercent") }
+    }
+
+    static let defaultMaxDeletes = 100
+    static let defaultMaxDeletePercent = 25
+
     /// Held in the Keychain, never in defaults.
     var token: String {
         didSet { Keychain.writeToken(token) }
@@ -33,6 +50,8 @@ final class AppModel {
     private(set) var state: SyncState = .idle(lastSync: nil)
     private(set) var fileCount = 0
     private(set) var conflicts: [String] = []
+    /// What the delete guard refused to remove, while it waits for a decision.
+    private(set) var pendingDeletions: [String]?
     private(set) var isConfigured = false
     private(set) var isInsecure = false
 
@@ -93,6 +112,12 @@ final class AppModel {
         serverURL = defaults.string(forKey: "serverURL") ?? ""
         syncFolder = defaults.string(forKey: "syncFolder") ?? Self.defaultFolder
         token = Keychain.readToken() ?? ""
+        // `integer(forKey:)` answers 0 for a key never written, and 0 would
+        // mean "refuse every deletion", so absence has to be told apart.
+        maxDeletesPerPull = defaults.object(forKey: "maxDeletesPerPull") as? Int
+            ?? Self.defaultMaxDeletes
+        maxDeletePercent = defaults.object(forKey: "maxDeletePercent") as? Int
+            ?? Self.defaultMaxDeletePercent
 
         refreshLaunchesAtLogin()
     }
@@ -110,7 +135,10 @@ final class AppModel {
         }
 
         let root = URL(fileURLWithPath: syncFolder, isDirectory: true)
-        let configuration = Configuration(serverURL: url, token: token, root: root)
+        let configuration = Configuration(
+            serverURL: url, token: token, root: root,
+            maxDeletesPerPull: max(maxDeletesPerPull, 1),
+            maxDeleteFraction: Double(min(max(maxDeletePercent, 1), 100)) / 100)
 
         do {
             let engine = try SyncEngine(configuration: configuration)
@@ -197,6 +225,37 @@ final class AppModel {
         Task { try? await engine.syncOnce() }
     }
 
+    /// Lets the refused deletion through, once, after asking.
+    ///
+    /// Asked again here even though the menu already shows the list: the menu
+    /// closes on the next click anywhere, and a single stray click must not be
+    /// enough to delete hundreds of files.
+    func authorizePendingDeletions() {
+        guard let engine, let paths = pendingDeletions else { return }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Delete \(paths.count) local files?"
+        alert.informativeText = """
+            They are gone from the server, so HomeSync will remove them from \
+            \(syncFolder) too. Do this only if you know why they disappeared.
+            """
+        alert.addButton(withTitle: "Delete \(paths.count) Files")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        Task { try? await engine.authorizeMassDeletion() }
+    }
+
+    /// Refuses the deletion for good: the files stay here and are uploaded
+    /// again, so every other machine gets them back. No confirmation, because
+    /// nothing is lost either way — at worst they have to be deleted again.
+    func restorePendingDeletions() {
+        guard let engine else { return }
+        Task { try? await engine.restoreMassDeletion() }
+    }
+
     func clearConflicts() {
         conflicts = []
         guard let engine else { return }
@@ -243,6 +302,7 @@ final class AppModel {
             }
 
             conflicts = await engine.conflicts
+            pendingDeletions = await engine.pendingMassDeletion
             fileCount = await engine.syncedFileCount
             isInsecure = await engine.isTransportInsecure
 
