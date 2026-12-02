@@ -283,6 +283,107 @@ struct SyncEngineTests {
         }
     }
 
+    @Test("an authorized mass deletion is applied, once")
+    func authorizedMassDeletion() async throws {
+        let machine = try TestMachine(maxDeletes: 3)
+
+        for index in 1...20 {
+            try machine.write("file-\(index).txt", "content \(index)")
+        }
+        try await machine.engine.syncOnce()
+
+        // Ten of them really are gone — a `.git` directory losing its objects
+        // to a gc looks exactly like this.
+        for index in 1...10 {
+            try await machine.server.delete(machine.scoped("file-\(index).txt"))
+        }
+        await #expect(throws: (any Error).self) {
+            try await machine.engine.syncOnce()
+        }
+        #expect(await machine.engine.pendingMassDeletion?.count == 10)
+        // The list is what the person decides on, so it has to name the files.
+        let pending = await machine.engine.pendingMassDeletion ?? []
+        #expect(pending.contains { $0 == "file-1.txt" || $0.hasSuffix("/file-1.txt") })
+
+        try await machine.engine.authorizeMassDeletion()
+
+        #expect(machine.files().count == 10)
+        #expect(await machine.engine.pendingMassDeletion == nil)
+        if case .paused = await machine.engine.currentState {
+            Issue.record("still paused after the deletion was authorized")
+        }
+
+        // The yes was for that deletion only. The next one is asked about again.
+        for index in 11...20 {
+            try await machine.server.delete(machine.scoped("file-\(index).txt"))
+        }
+        await #expect(throws: (any Error).self) {
+            try await machine.engine.syncOnce()
+        }
+        #expect(machine.files().count == 10)
+    }
+
+    @Test("an authorization covers only the paths that were shown")
+    func authorizationCoversOnlyShownPaths() async throws {
+        let machine = try TestMachine(maxDeletes: 3)
+
+        for index in 1...20 {
+            try machine.write("file-\(index).txt", "content \(index)")
+        }
+        try await machine.engine.syncOnce()
+
+        for index in 1...5 {
+            try await machine.server.delete(machine.scoped("file-\(index).txt"))
+        }
+        await #expect(throws: (any Error).self) {
+            try await machine.engine.syncOnce()
+        }
+        #expect(await machine.engine.pendingMassDeletion?.count == 5)
+
+        // More vanishes between the question and the answer.
+        for index in 6...15 {
+            try await machine.server.delete(machine.scoped("file-\(index).txt"))
+        }
+        await #expect(throws: (any Error).self) {
+            try await machine.engine.authorizeMassDeletion()
+        }
+        #expect(machine.files().count == 20)
+        #expect(await machine.engine.pendingMassDeletion?.count == 15)
+    }
+
+    @Test("a refused mass deletion can be undone by putting the files back")
+    func restoredMassDeletion() async throws {
+        let machine = try TestMachine(maxDeletes: 3)
+
+        for index in 1...10 {
+            try machine.write("file-\(index).txt", "content \(index)")
+        }
+        try await machine.engine.syncOnce()
+
+        for index in 1...10 {
+            try await machine.server.delete(machine.scoped("file-\(index).txt"))
+        }
+        await #expect(throws: (any Error).self) {
+            try await machine.engine.syncOnce()
+        }
+
+        let summary = try await machine.engine.restoreMassDeletion()
+
+        // Nothing was removed here, everything went back up, and the server
+        // holds the content again for every other machine to download.
+        #expect(machine.files().count == 10)
+        #expect(summary.uploaded == 10)
+        #expect(try await machine.server.read(machine.scoped("file-1.txt")) == "content 1")
+        #expect(await machine.engine.pendingMassDeletion == nil)
+        if case .paused = await machine.engine.currentState {
+            Issue.record("still paused after the files were restored")
+        }
+
+        // And it stays settled: the next cycle has nothing left to argue about.
+        let next = try await machine.engine.syncOnce()
+        #expect(next.isEmpty)
+    }
+
     @Test("losing the state database does not delete the folder")
     func forgottenStateKeepsLocalFiles() async throws {
         let machine = try TestMachine()

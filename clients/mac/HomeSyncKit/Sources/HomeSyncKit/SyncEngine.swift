@@ -26,6 +26,15 @@ public actor SyncEngine {
     private var status: SyncState = .idle(lastSync: nil)
     private var knownConflicts: [String] = []
 
+    /// The local files the last refused pull would have deleted, while that
+    /// refusal stands. It is what a person is shown and asked to confirm, so
+    /// it is kept as data rather than parsed back out of the pause message.
+    private var refusedDeletions: [String]?
+    /// The paths a person has said yes to. It covers exactly the list they
+    /// were shown: if anything else has gone missing on the server since, that
+    /// is a different decision and the guard asks again.
+    private var authorizedDeletions: Set<String> = []
+
     public init(configuration: Configuration, session: URLSession = .homeSync) throws {
         self.configuration = configuration
         self.api = APIClient(
@@ -43,6 +52,43 @@ public actor SyncEngine {
     public var isTransportInsecure: Bool { api.isInsecure }
 
     public func clearConflicts() { knownConflicts.removeAll() }
+
+    /// The paths of the mass deletion waiting for a decision, or nil if there
+    /// is none. Lets an interface show what would go before offering to go
+    /// ahead.
+    public var pendingMassDeletion: [String]? { refusedDeletions }
+
+    /// Applies the deletion the guard last refused, once.
+    ///
+    /// There for when the deletions are real — a `.git` directory let through
+    /// the ignore rules rewrites and drops hundreds of objects in one commit.
+    /// The authorization is spent by the cycle it starts, whatever that cycle
+    /// does, so it can never wave through a later, unrelated mass deletion.
+    @discardableResult
+    public func authorizeMassDeletion() async throws -> SyncSummary {
+        guard let refused = refusedDeletions else { return SyncSummary() }
+        authorizedDeletions = Set(refused)
+        defer { authorizedDeletions = [] }
+        return try await syncOnce()
+    }
+
+    /// The other answer: the files stay, and go back to the server.
+    ///
+    /// Forgetting them is the whole mechanism. A path with no record is never
+    /// deletable on the server's word, so the pull steps past its tombstone
+    /// and keeps it, and the push sees a file the server does not have and
+    /// uploads it — the same route a file with unsynced local content already
+    /// takes. Every other machine then receives it back as a new file, and the
+    /// two sides agree again without anything having been deleted anywhere.
+    @discardableResult
+    public func restoreMassDeletion() async throws -> SyncSummary {
+        guard let refused = refusedDeletions else { return SyncSummary() }
+        try state.transaction {
+            for path in refused { try state.forget(path) }
+        }
+        refusedDeletions = nil
+        return try await syncOnce()
+    }
 
     // MARK: - Running
 
@@ -168,6 +214,7 @@ public actor SyncEngine {
             let pushed = try await push()
 
             let summary = pulled + pushed
+            refusedDeletions = nil
             status = .idle(lastSync: Date())
             return summary
         } catch {
@@ -263,10 +310,11 @@ public actor SyncEngine {
     /// the engine already refuses to touch — pausing over deletions that were
     /// never going to happen.
     private func checkDeleteGuard(_ entries: [RemoteEntry]) throws {
-        let deletions = try entries.filter { entry in
+        let doomed = try entries.filter { entry in
             guard entry.deleted, let local = store.describe(entry.path) else { return false }
             return try isDeletable(entry.path, local: local)
-        }.count
+        }.map(\.path)
+        let deletions = doomed.count
         guard deletions > 0 else { return }
 
         let known = (try? state.count()) ?? 0
@@ -280,6 +328,12 @@ public actor SyncEngine {
 
         guard deletions > limit else { return }
 
+        if Set(doomed).isSubset(of: authorizedDeletions) {
+            authorizedDeletions = []
+            return
+        }
+
+        refusedDeletions = doomed.sorted()
         let reason = """
             refusing to delete \(deletions) local files in one go (limit \(limit)). \
             This usually means the server's volume is not mounted or the local \
